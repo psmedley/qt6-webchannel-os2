@@ -64,6 +64,8 @@ public:
 
     QList<QJsonObject> messagesSent() const { return mMessagesSent; }
 
+    void clearMessages() { mMessagesSent.clear(); }
+
 public slots:
     void sendMessage(const QJsonObject &message) override
     {
@@ -228,6 +230,7 @@ public slots:
     void setBool(bool b);
     double readDouble() const;
     void setDouble(double d);
+    void setIntDouble(int i, double d);
     QVariant readVariant() const;
     void setVariant(const QVariant &v);
     QJsonValue readJsonValue() const;
@@ -283,6 +286,16 @@ private slots:
     void testBindings();
     void testDeletionDuringMethodInvocation_data();
     void testDeletionDuringMethodInvocation();
+    void testRejectsMissingArguments();
+    void testRejectsUnresolvableObjectId();
+    void testRejectsUnresolvableObjectIdInMethodCall();
+    void testAcceptsExplicitNullForObjectPointer();
+    void testRejectsMismatchedObjectClass();
+    void testRejectsMismatchedObjectClassByName();
+    void testRejectsMismatchedObjectClassByIndex();
+    void testRejectsUnconvertibleArgument();
+    void testRejectsNonSignalIndex();
+    void testIgnoresDisconnectFromUnconnectedSignal();
 
 #if QT_CONFIG(future)
     void testAsyncMethodReturningFuture_data();
@@ -291,6 +304,9 @@ private slots:
 
     void qtbug46548_overriddenProperties();
     void qtbug62388_wrapObjectMultipleTransports();
+    void qtbug150200_transportStateRemovedOnDestroy();
+    void qtbug150200_transportStateRemovedOnDisconnect();
+    void qtbug150200_newTransportDoesNotInheritState();
 
 private:
     DummyTransport *m_dummyTransport;

@@ -21,9 +21,13 @@
 #include <QtConcurrent>
 #endif
 
+#include <cstddef>
 #include <memory>
+#include <new>
 #include <optional>
 #include <vector>
+
+using namespace Qt::StringLiterals;
 
 QT_USE_NAMESPACE
 
@@ -310,6 +314,14 @@ double TestWebChannel::readDouble() const
 
 void TestWebChannel::setDouble(double d)
 {
+    m_lastDouble = d;
+    emit lastDoubleChanged();
+}
+
+void TestWebChannel::setIntDouble(int i, double d)
+{
+    m_lastInt = i;
+    emit lastIntChanged();
     m_lastDouble = d;
     emit lastDoubleChanged();
 }
@@ -1063,8 +1075,10 @@ void TestWebChannel::testJsonToVariant()
     QFETCH(QJsonValue, json);
     QFETCH(QVariant, targetVariant);
 
-    QVariant convertedValue = channel.d_func()->publisher->toVariant(json, targetVariant.userType());
-    QCOMPARE(convertedValue, targetVariant);
+    const std::optional<QVariant> convertedValue =
+            channel.d_func()->publisher->toVariant(json, targetVariant.userType());
+    QVERIFY(convertedValue);
+    QCOMPARE(*convertedValue, targetVariant);
 }
 
 void TestWebChannel::testInfiniteRecursion()
@@ -1423,6 +1437,289 @@ void TestWebChannel::testDeletionDuringMethodInvocation()
         QCOMPARE(transport->messagesSent().size(), deleteChannel ? 0 : 1);
 }
 
+void TestWebChannel::testRejectsMissingArguments()
+{
+    QWebChannel channel;
+    channel.connectTo(m_dummyTransport);
+    auto *publisher = channel.d_func()->publisher;
+
+    const int index = metaObject()->indexOfMethod("setInt(int)");
+    QVERIFY(index >= 0);
+
+    m_lastInt = 0;
+    publisher->invokeMethod(this, index, QJsonArray{42});
+    QCOMPARE(m_lastInt, 42);
+
+    QTest::ignoreMessage(QtWarningMsg,
+                         QRegularExpression("0 arguments given, but method requires 1"));
+    publisher->invokeMethod(this, index, QJsonArray());
+    QCOMPARE(m_lastInt, 42);
+
+    const int index2 = metaObject()->indexOfMethod("setIntDouble(int,double)");
+    QVERIFY(index2 >= 0);
+
+    m_lastInt = 7;
+    m_lastDouble = 4.2;
+
+    QTest::ignoreMessage(QtWarningMsg,
+                         QRegularExpression("1 arguments given, but method requires 2"));
+    publisher->invokeMethod(this, index2, QJsonArray{1});
+    QCOMPARE(m_lastInt, 7);
+    QCOMPARE(m_lastDouble, 4.2);
+}
+
+void TestWebChannel::testRejectsUnresolvableObjectId()
+{
+    QWebChannel channel;
+    channel.connectTo(m_dummyTransport);
+
+    TestObject obj;
+    obj.setObjectProperty(&obj);
+    channel.registerObject(u"obj"_s, &obj);
+    auto *publisher = channel.d_func()->publisher;
+    publisher->initializeClient(m_dummyTransport);
+
+    const int index = obj.metaObject()->indexOfProperty("objectProperty");
+    QVERIFY(index >= 0);
+
+    QTest::ignoreMessage(QtWarningMsg,
+                         QRegularExpression("No wrapped object"));
+    QTest::ignoreMessage(QtWarningMsg,
+                         QRegularExpression("Cannot convert argument QJsonValue"));
+    QTest::ignoreMessage(QtWarningMsg,
+                         QRegularExpression("Conversion failed:"));
+    publisher->setProperty(&obj, index,
+                           QJsonObject{{ u"id"_s, u"nope"_s }});
+
+    // Must be left alone, not overwritten with nullptr.
+    QCOMPARE(obj.objectProperty(), &obj);
+}
+
+void TestWebChannel::testRejectsUnresolvableObjectIdInMethodCall()
+{
+    QWebChannel channel;
+    channel.connectTo(m_dummyTransport);
+
+    TestObject obj;
+    channel.registerObject(u"obj"_s, &obj);
+    auto *publisher = channel.d_func()->publisher;
+    publisher->initializeClient(m_dummyTransport);
+    obj.setObjectProperty(&obj);
+
+    QTest::ignoreMessage(QtWarningMsg,
+                         QRegularExpression("No wrapped object"));
+    QTest::ignoreMessage(QtWarningMsg,
+                         QRegularExpression("No wrapped object"));
+    QTest::ignoreMessage(QtWarningMsg,
+                         QRegularExpression("Cannot convert argument QJsonValue"));
+    QTest::ignoreMessage(QtWarningMsg,
+                         QRegularExpression("Cannot invoke"));
+
+    // Same rejection, but through invokeMethod_helper rather than setProperty.
+    publisher->invokeMethod(&obj, "setObjectProperty"_ba,
+                            QJsonArray{ QJsonObject{{ u"id"_s, u"nope"_s }} });
+
+    // Must be left alone, not overwritten with nullptr.
+    QCOMPARE(obj.objectProperty(), &obj);
+}
+
+void TestWebChannel::testAcceptsExplicitNullForObjectPointer()
+{
+    QWebChannel channel;
+    channel.connectTo(m_dummyTransport);
+
+    TestObject obj;
+    obj.setObjectProperty(&obj);
+    channel.registerObject(u"obj"_s, &obj);
+    auto *publisher = channel.d_func()->publisher;
+    publisher->initializeClient(m_dummyTransport);
+
+    const int index = obj.metaObject()->indexOfProperty("objectProperty");
+    publisher->setProperty(&obj, index, QJsonValue(QJsonValue::Null));
+
+    // Rejecting unresolvable ids must not break the legitimate null case.
+    QCOMPARE(obj.objectProperty(), nullptr);
+}
+
+// Mismatched classes used to be caught by QMetaProperty::write().
+// toVariant() now rejects them itself, so the wrong class never
+// reaches the property. The variant is typed to match the property,
+// so write() no longer converts and no longer checks.
+void TestWebChannel::testRejectsMismatchedObjectClass()
+{
+    QWebChannel channel;
+    channel.connectTo(m_dummyTransport);
+
+    TestObject receiver;
+    QObject decoy;
+    channel.registerObject(u"receiver"_s, &receiver);
+    channel.registerObject(u"decoy"_s, &decoy);
+    auto *publisher = channel.d_func()->publisher;
+    publisher->initializeClient(m_dummyTransport);
+
+    receiver.setReturnedObject(nullptr);
+
+    // returnedObject is declared TestObject*, so a plain QObject must be refused.
+    const int index = receiver.metaObject()->indexOfProperty("returnedObject");
+    QVERIFY(index >= 0);
+
+    QTest::ignoreMessage(QtWarningMsg,
+                         QRegularExpression("Cannot convert argument QJsonValue"));
+    QTest::ignoreMessage(QtWarningMsg,
+                         QRegularExpression("Conversion failed:"));
+
+    publisher->setProperty(&receiver, index,
+                           QJsonObject{ { u"id"_s, u"decoy"_s } });
+
+    QCOMPARE(receiver.returnedObject(), nullptr);
+}
+
+void TestWebChannel::testRejectsMismatchedObjectClassByName()
+{
+    QWebChannel channel;
+    channel.connectTo(m_dummyTransport);
+
+    TestObject receiver;
+    QObject decoy;
+    channel.registerObject(u"decoy"_s, &decoy);
+    auto *publisher = channel.d_func()->publisher;
+    publisher->initializeClient(m_dummyTransport);
+
+    receiver.setReturnedObject(nullptr);
+
+    QTest::ignoreMessage(QtWarningMsg,
+                         QRegularExpression("Cannot convert argument QJsonValue"));
+    QTest::ignoreMessage(QtWarningMsg,
+                         QRegularExpression("Cannot invoke"));
+
+    publisher->invokeMethod(&receiver, "setReturnedObject"_ba,
+                            QJsonArray{ QJsonObject{ { u"id"_s, u"decoy"_s } } });
+
+    QCOMPARE(receiver.returnedObject(), nullptr);
+}
+
+void TestWebChannel::testRejectsMismatchedObjectClassByIndex()
+{
+    QWebChannel channel;
+    channel.connectTo(m_dummyTransport);
+
+    TestObject receiver;
+    QObject decoy;
+    channel.registerObject(u"decoy"_s, &decoy);
+    auto *publisher = channel.d_func()->publisher;
+    publisher->initializeClient(m_dummyTransport);
+
+    const int index =
+            receiver.metaObject()->indexOfMethod("setReturnedObject(TestObject*)");
+    QVERIFY(index >= 0);
+
+    receiver.setReturnedObject(nullptr);
+
+    QTest::ignoreMessage(QtWarningMsg,
+                         QRegularExpression("Cannot convert argument QJsonValue"));
+    QTest::ignoreMessage(QtWarningMsg,
+                         QRegularExpression("Cannot invoke"));
+
+    publisher->invokeMethod(&receiver, index,
+                            QJsonArray{ QJsonObject{ { u"id"_s,
+                                                       u"decoy"_s } } });
+
+    QCOMPARE(receiver.returnedObject(), nullptr);
+}
+
+void TestWebChannel::testRejectsUnconvertibleArgument()
+{
+    QWebChannel channel;
+    channel.connectTo(m_dummyTransport);
+    auto *publisher = channel.d_func()->publisher;
+
+    const QUrl before(u"http://example.com"_s);
+    setUrl(before);
+
+    QTest::ignoreMessage(QtWarningMsg,
+                         QRegularExpression("Could not convert argument QJsonValue"));
+    QTest::ignoreMessage(QtWarningMsg,
+                         QRegularExpression("Cannot invoke"));
+
+    // A JSON object has no conversion to QUrl by either route.
+    publisher->invokeMethod(this, "setUrl"_ba,
+                            QJsonArray{ QJsonObject{ { u"not"_s,
+                                                       u"a url"_s } } });
+
+    QCOMPARE(readUrl(), before);
+}
+
+void TestWebChannel::testRejectsNonSignalIndex()
+{
+    QWebChannel channel;
+    TestObject obj;
+    channel.registerObject(u"obj"_s, &obj);
+    channel.connectTo(m_dummyTransport);
+    auto *publisher = channel.d_func()->publisher;
+    publisher->initializeClient(m_dummyTransport);
+
+    const int slotIndex = obj.metaObject()->indexOfMethod("setObjectProperty(QObject*)");
+    QVERIFY(slotIndex >= 0);
+    QCOMPARE(obj.metaObject()->method(slotIndex).methodType(), QMetaMethod::Slot);
+
+    QJsonObject connectMessage;
+    connectMessage[u"type"_s] = TypeConnectToSignal;
+    connectMessage[u"object"_s] = u"obj"_s;
+    connectMessage[u"signal"_s] = slotIndex;
+
+    QTest::ignoreMessage(QtWarningMsg,
+                         QRegularExpression(u"Method with index %1 .* is not a signal."_s.arg(slotIndex)));
+    publisher->handleMessage(connectMessage, m_dummyTransport);
+
+    auto *handler = publisher->signalHandlerFor(&obj);
+    QVERIFY(!handler->m_connectionsCounter.value(&obj).contains(slotIndex));
+    QVERIFY(!handler->m_signalArgumentTypes.value(obj.metaObject()).contains(slotIndex));
+
+    // A real signal still connects
+    const int signalIndex = obj.metaObject()->indexOfSignal("replay()");
+    QVERIFY(signalIndex >= 0);
+    connectMessage[u"signal"_s] = signalIndex;
+    publisher->handleMessage(connectMessage, m_dummyTransport);
+
+    m_dummyTransport->clearMessages();
+    obj.fire();
+    QVERIFY(!m_dummyTransport->messagesSent().isEmpty());
+    QVERIFY(handler->m_connectionsCounter.value(&obj).contains(signalIndex));
+    QVERIFY(handler->m_signalArgumentTypes.value(obj.metaObject()).contains(signalIndex));
+}
+
+void TestWebChannel::testIgnoresDisconnectFromUnconnectedSignal()
+{
+    QWebChannel channel;
+    TestObject obj;
+    channel.registerObject(u"obj"_s, &obj);
+    channel.connectTo(m_dummyTransport);
+    auto *publisher = channel.d_func()->publisher;
+    publisher->initializeClient(m_dummyTransport);
+
+    const int signalIndex = obj.metaObject()->indexOfSignal("replay()");
+    QVERIFY(signalIndex >= 0);
+    auto *handler = publisher->signalHandlerFor(&obj);
+    QVERIFY(!handler->m_connectionsCounter.value(&obj).contains(signalIndex));
+
+    QJsonObject disconnectMessage;
+    disconnectMessage[u"type"_s] = TypeDisconnectFromSignal;
+    disconnectMessage[u"object"_s] = u"obj"_s;
+    disconnectMessage[u"signal"_s] = signalIndex;
+    publisher->handleMessage(disconnectMessage, m_dummyTransport);
+    // The lookup must not create the entry it failed to find.
+    QVERIFY(!handler->m_connectionsCounter.value(&obj).contains(signalIndex));
+
+    // The guard must not break a disconnect of a signal that is connected.
+    QJsonObject connectMessage = disconnectMessage;
+    connectMessage[u"type"_s] = TypeConnectToSignal;
+    publisher->handleMessage(connectMessage, m_dummyTransport);
+    QVERIFY(handler->m_connectionsCounter.value(&obj).value(signalIndex).first);
+    QCOMPARE(handler->m_connectionsCounter.value(&obj).value(signalIndex).second, 1);
+    publisher->handleMessage(disconnectMessage, m_dummyTransport);
+    QVERIFY(!handler->m_connectionsCounter.value(&obj).contains(signalIndex));
+}
+
 #if QT_CONFIG(future)
 void TestWebChannel::testAsyncMethodReturningFuture_data()
 {
@@ -1573,6 +1870,98 @@ void TestWebChannel::qtbug62388_wrapObjectMultipleTransports()
     QCOMPARE(queryObjectInfo(&obj, &transport2), objectInfo2);
 
     // don't crash when the transports are destroyed
+}
+
+// Scenario: A transport is destroyed while it is still connected.
+// Given a publisher that holds per-transport state for the transport,
+// when the transport is destroyed,
+// then the publisher erases the per-transport state.
+void TestWebChannel::qtbug150200_transportStateRemovedOnDestroy()
+{
+    // GIVEN: A publisher that holds per-transport state
+    QWebChannel channel;
+    QMetaObjectPublisher *publisher = channel.d_func()->publisher;
+    auto transport = std::make_unique<DummyTransport>();
+
+    channel.connectTo(transport.get());
+    publisher->initializeClient(transport.get());
+    publisher->setClientIsIdle(true, transport.get());
+    QCOMPARE(publisher->transportState.size(), 1);
+
+    // WHEN: The transport is destroyed
+    transport.reset();
+
+    // THEN: The publisher erases the per-transport state
+    QCOMPARE(publisher->transportState.size(), 0);
+}
+
+// Scenario: A transport is disconnected from the channel.
+// Given a publisher that holds per-transport state for the transport,
+// when the transport is disconnected,
+// then the publisher erases the per-transport state.
+void TestWebChannel::qtbug150200_transportStateRemovedOnDisconnect()
+{
+    // GIVEN: A publisher that holds per-transport state
+    QWebChannel channel;
+    QMetaObjectPublisher *publisher = channel.d_func()->publisher;
+    DummyTransport transport;
+
+    channel.connectTo(&transport);
+    publisher->initializeClient(&transport);
+    publisher->setClientIsIdle(true, &transport);
+    QCOMPARE(publisher->transportState.size(), 1);
+
+    // WHEN: The transport is disconnected
+    channel.disconnectFrom(&transport);
+
+    // THEN: The publisher erases the per-transport state
+    QCOMPARE(publisher->transportState.size(), 0);
+}
+
+// Scenario: A new transport reuses the address of a destroyed transport.
+// Given a destroyed transport that was idle and had a queued message,
+// when a new transport is constructed at the same address,
+// then the new client is not idle and gets no queued message.
+void TestWebChannel::qtbug150200_newTransportDoesNotInheritState()
+{
+    // Runs the destructor of a transport that was constructed in place,
+    // and leaves the storage itself alone.
+    struct InPlaceDeleter
+    {
+        void operator()(DummyTransport *transport) const
+        {
+            transport->~DummyTransport();
+        }
+    };
+    using InPlaceTransport = std::unique_ptr<DummyTransport, InPlaceDeleter>;
+
+    // GIVEN: A destroyed transport that was idle and had a queued message
+    QWebChannel channel;
+    QMetaObjectPublisher *publisher = channel.d_func()->publisher;
+
+    alignas(DummyTransport) std::byte storage[sizeof(DummyTransport)];
+    InPlaceTransport oldTransport(new (storage) DummyTransport);
+    const void *oldAddress = oldTransport.get();
+
+    channel.connectTo(oldTransport.get());
+    publisher->initializeClient(oldTransport.get());
+    publisher->setClientIsIdle(true, oldTransport.get());
+    publisher->enqueueMessage(QJsonObject{{"type", "stale"}},
+                              oldTransport.get());
+    QCOMPARE(publisher->isClientIdle(oldTransport.get()), true);
+
+    oldTransport.reset();
+
+    // WHEN: A new transport is constructed at the same address
+    InPlaceTransport newTransport(new (storage) DummyTransport);
+    QCOMPARE(static_cast<const void *>(newTransport.get()), oldAddress);
+    channel.connectTo(newTransport.get());
+    publisher->initializeClient(newTransport.get());
+
+    // THEN: The new client is not idle and gets no queued message
+    QCOMPARE(publisher->isClientIdle(newTransport.get()), false);
+    publisher->setClientIsIdle(true, newTransport.get());
+    QCOMPARE(newTransport->messagesSent().size(), 0);
 }
 
 QTEST_MAIN(TestWebChannel)

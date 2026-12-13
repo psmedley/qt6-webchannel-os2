@@ -187,11 +187,15 @@ void attachContinuationToFutureInVariant(const QVariant &result, QPointer<QObjec
         }
 
         auto iface = QFutureInterfaceBase::get(f);
-        // If we pass a context object to f.then() and the future originates in a
-        // different thread, this assertions fails. Why?
-        // For the time being, work around that with QMetaObject::invokeMethod()
-        // in safeSendResponse().
-        Q_ASSERT(iface.resultCount() > 0);
+        // A non-void QFuture that finishes without a result is nearly always a
+        // mistake in the invoked method. It is legal, so report it rather than
+        // read a result that is not there.
+        if (iface.resultCount() == 0) {
+            qWarning("A QFuture<%s> finished without a result. The client receives null.",
+                     resultType.name());
+            continuation(QVariant{});
+            return;
+        }
 
         QMutexLocker<QMutex> locker(&iface.mutex());
         if (iface.resultStoreBase().resultAt(0).isVector()) {
@@ -528,7 +532,13 @@ QVariant QMetaObjectPublisher::invokeMethod_helper(QObject *const object, const 
     // start with the formal parameters
     for (qsizetype i = 0; i < names.size() - 1; ++i) {
         QMetaType mt = method.parameterMetaType(i);
-        QVariant &v = variants.emplace_back(toVariant(args.at(i), mt.id()));
+        std::optional<QVariant> converted = toVariant(args.at(i), mt.id());
+        if (!converted) {
+            qWarning() << "Cannot invoke" << method.methodSignature() << "on object" << object
+                       << ". Parameter" << i << "could not be converted.";
+            return QJsonValue();
+        }
+        QVariant &v = variants.emplace_back(std::move(*converted));
         parameters[i + 1] = v.data();
         names[i + 1] = mt.name();
         metaTypes[i + 1] = mt.iface();
@@ -588,9 +598,15 @@ QVariant QMetaObjectPublisher::invokeMethod(QObject *const object, const QMetaMe
     } else if (method.methodType() != QMetaMethod::Method && method.methodType() != QMetaMethod::Slot) {
         qWarning() << "Cannot invoke non-public method" << method.name() << "on object" << object << '.';
         return QJsonValue();
+    } else if (args.size() < method.parameterCount()) {
+        qWarning() << "Cannot invoke" << method.methodSignature() << "on" << object << "object:"
+                   << args.size() << "arguments given, but method requires"
+                   << method.parameterCount() << '.';
+        return QJsonValue();
     } else if (args.size() > method.parameterCount()) {
-        qWarning() << "Ignoring additional arguments while invoking method" << method.name() << "on object" << object << ':'
-                   << args.size() << "arguments given, but method only takes" << method.parameterCount() << '.';
+        qWarning() << "Ignoring additional arguments while invoking method" << method.name()
+                   << "on object" << object << ':' << args.size()
+                   << "arguments given, but method only takes" << method.parameterCount() << '.';
     }
 
     return invokeMethod_helper(object, method, args);
@@ -649,8 +665,15 @@ void QMetaObjectPublisher::setProperty(QObject *object, const int propertyIndex,
     QMetaProperty property = object->metaObject()->property(propertyIndex);
     if (!property.isValid()) {
         qWarning() << "Cannot set unknown property" << propertyIndex << "of object" << object;
-    } else if (!property.write(object, toVariant(value, property.userType()))) {
-        qWarning() << "Could not write value " << value << "to property" << property.name() << "of object" << object;
+        return;
+    }
+    const std::optional<QVariant> variant = toVariant(value, property.userType());
+    if (!variant) {
+        qWarning() << "Conversion failed: Could not write value " << value << "to property"
+                   << property.name() << "of object" << object;
+    } else if (!property.write(object, *variant)) {
+        qWarning() << "Could not write value " << value << "to property" << property.name()
+                   << "of object" << object;
     }
 }
 
@@ -783,15 +806,33 @@ QVariant QMetaObjectPublisher::unwrapVariant(const QVariant &value) const
     return value;
 }
 
-QVariant QMetaObjectPublisher::toVariant(const QJsonValue &value, int targetType) const
+std::optional<QVariant>
+QMetaObjectPublisher::toVariant(const QJsonValue &value, int targetType) const
 {
     QMetaType target(targetType);
 
     if (target.flags() & QMetaType::PointerToQObject) {
+        if (value.isNull())
+            return QVariant::fromValue<QObject *>(nullptr);
         const QJsonObject obj = value.toObject();
         QObject *unwrappedObject = unwrapObject(obj.value(KEY_ID).toString());
-        if (unwrappedObject == nullptr)
-            qWarning() << "Cannot not convert non-object argument" << value << "to QObject*.";
+        if (!unwrappedObject) {
+            qWarning() << "Cannot convert argument" << value << "to" << target.name();
+            return std::nullopt;
+        }
+
+        const QMetaObject *targetMeta = target.metaObject();
+        if (!targetMeta) {
+            qWarning() << "Cannot convert argument" << value << "to" << target.name()
+                       << "- no metaobject is available to verify the object's class";
+            return std::nullopt;
+        }
+        if (!unwrappedObject->metaObject()->inherits(targetMeta)) {
+            qWarning() << "Cannot convert argument" << value << "to" << target.name()
+                       << "- object is a" << unwrappedObject->metaObject()->className()
+                       << "which does not inherit" << targetMeta->className();
+            return std::nullopt;
+        }
         return QVariant::fromValue(unwrappedObject);
     } else if (isQFlagsType(targetType)) {
         int flagsValue = value.toInt();
@@ -804,10 +845,13 @@ QVariant QMetaObjectPublisher::toVariant(const QJsonValue &value, int targetType
     if (auto converted = variant; converted.convert(target)) {
         variant = std::move(converted);
     } else if (targetType != QMetaType::QVariant) {
-        if (QVariant converted = value; converted.convert(target))
+        if (QVariant converted = value; converted.convert(target)) {
             variant = std::move(converted);
-        else
-            qWarning() << "Could not convert argument" << value << "to target type" << target.name() << '.';
+        } else {
+            qWarning() << "Could not convert argument" << value
+                       << "to target type" << target.name() << '.';
+            return std::nullopt;
+        }
     }
     return unwrapVariant(variant);
 }
@@ -832,7 +876,12 @@ int QMetaObjectPublisher::conversionScore(const QJsonValue &value, int targetTyp
             return IncompatibleScore;
 
         QObject *unwrappedObject = unwrapObject(object[KEY_ID].toString());
-        return unwrappedObject != nullptr ? PerfectMatchScore : IncompatibleScore;
+        if (!unwrappedObject)
+            return IncompatibleScore;
+        const QMetaObject *targetMeta = target.metaObject();
+        if (!targetMeta || !unwrappedObject->metaObject()->inherits(targetMeta))
+            return IncompatibleScore;
+        return PerfectMatchScore;
     } else if (targetType == QMetaType::QVariant) {
         return VariantScore;
     }
@@ -866,6 +915,8 @@ int QMetaObjectPublisher::methodOverloadBadness(const QMetaMethod &method, const
 
 void QMetaObjectPublisher::transportRemoved(QWebChannelAbstractTransport *transport)
 {
+    transportState.remove(transport);
+
     auto it = transportedWrappedObjects.find(transport);
     // It is not allowed to modify a container while iterating over it. So save
     // objects which should be removed and call objectDestroyed() on them later.
